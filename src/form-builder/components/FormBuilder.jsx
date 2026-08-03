@@ -364,29 +364,76 @@ export default class FormBuilder extends Component {
   }
 
   fixuuid(value, fileName) {
-    const checkPromises = [];
+    const self = this;
+    const conceptCache = {};
+    
+    // Collect all unique concept names
+    const conceptNames = [];
+    const seenNames = {};
+    
     const concepts = jsonpath.query(value, '$..concept');
     const setMembers = jsonpath.query(value, '$..setMembers');
     const conceptAnswers = jsonpath.query(value, '$..answers');
 
-    concepts.forEach((concept) => {
-      this.validateConcept(concept, checkPromises);
-    });
+    const collectNames = (concept) => {
+      const name = this.getConceptNameWithoutUnit(concept);
+      if (!seenNames[name]) {
+        seenNames[name] = true;
+        conceptNames.push(name);
+      }
+    };
 
-    setMembers.forEach((setMember) => {
-      setMember.forEach((member) => {
-        this.validateConcept(member, checkPromises);
+    concepts.forEach(collectNames);
+    setMembers.forEach((setMember) => setMember.forEach(collectNames));
+    conceptAnswers.forEach((answers) => answers.forEach(collectNames));
+
+    // Batch process in groups of 10
+    const batchSize = 10;
+    const batches = [];
+    for (let i = 0; i < conceptNames.length; i += batchSize) {
+      batches.push(conceptNames.slice(i, i + batchSize));
+    }
+
+    // Process each concept and collect UUIDs
+    let promiseChain = Promise.resolve();
+    const uuidMap = {};
+
+    batches.forEach((batch) => {
+      promiseChain = promiseChain.then(() => {
+        const batchPromises = batch.map((name) => {
+          return httpInterceptor
+            .get(`${formBuilderConstants.conceptUrl}?q=${name}&source=byFullySpecifiedName&v=custom:(uuid,name:(name))`)
+            .then((response) => {
+              const result = find(response.results,
+                (res) => res.name && res.name.name === name);
+              if (result) {
+                uuidMap[name] = result.uuid;
+                return result.uuid;
+              }
+              throw new Error(`Concept name not found ${name}`);
+            });
+        });
+        return Promise.all(batchPromises);
       });
     });
 
-    conceptAnswers.forEach((answers) => {
-      answers.forEach((answer) => {
-        this.validateConcept(answer, checkPromises);
-      });
-    });
+    // After all batches complete, assign UUIDs to concepts
+    return promiseChain
+      .then(() => {
+        // Assign UUIDs to all concepts
+        const allConcepts = [];
+        concepts.forEach((c) => allConcepts.push(c));
+        setMembers.forEach((setMember) => setMember.forEach((c) => allConcepts.push(c)));
+        conceptAnswers.forEach((answers) => answers.forEach((c) => allConcepts.push(c)));
 
-    const self = this;
-    return Promise.all(checkPromises.map(promise => promise
+        allConcepts.forEach((concept) => {
+          const name = this.getConceptNameWithoutUnit(concept);
+          if (uuidMap[name]) {
+            // eslint-disable-next-line
+            concept.uuid = uuidMap[name];
+          }
+        });
+      })
       .catch(e => {
         if (self.formConceptValidationResults[fileName] !== undefined) {
           self.formConceptValidationResults[fileName].push(e.message);
@@ -394,7 +441,9 @@ export default class FormBuilder extends Component {
           self.formConceptValidationResults[fileName] = [e.message];
         }
       })
-    ));
+      .then(() => {
+        return Promise.resolve();
+      });
   }
 
   validateExport(formUuids) {
